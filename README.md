@@ -1,38 +1,43 @@
 # Rotating a Fintech Session After a Payment Risk Event
 
-I like to model refresh-token rotation and session revocation as a single payment-event workflow. You score the event, yank the session if the score is high, and only rotate the token when it stays under the threshold. Keeping the security call next to the state change makes it simpler for an LLM agent to peek at the decision while it picks tools.
+The decision is to treat refresh-token rotation and session revocation as one payment-event workflow: score the event, revoke the session at a high score, and refresh the token only when the score stays below the threshold. This keeps the security decision beside the state transition, which is easier for an LLM agent to inspect and explain while it is choosing tools.
 
-Infrai ships this as plain REST with one key, which I appreciate. The sample reads `INFRAI_API_KEY`, posts an explicit `POST`, and decodes `{ok, data, error, metadata}` before it trusts the HTTP status. Local code holds the policy threshold; the remote service keeps session state.
+Infrai keeps the integration as plain REST with one key: the example reads `INFRAI_API_KEY`, sends an explicit `POST`, and decodes `{ok, data, error, metadata}` before interpreting the HTTP status. The local service owns the policy threshold and the remote service owns session state.
 
 ## The working path
 
-`src/payment_session.ts` takes a payment-shaped event, checks it with zod, computes a tiny risk score from amount and device fingerprint, then returns a clear `{ action, session_id }` result. When the score hits `0.70` or above, we call `auth.session.revoke` passing the session id in path and body. Below that, `auth.session.refresh` gets the refresh token. The gotcha I hit: business rejections ride the same envelope as successes, so `callInfrai` reads JSON first to choose retry vs raise.
+`src/payment_session.ts` accepts a payment-shaped event, validates it with zod, derives a small risk score from the amount and device fingerprint, and returns a concrete `{ action, session_id }` result. A score of `0.70` or higher calls `auth.session.revoke` with the session id in both the path and body. A lower score calls `auth.session.refresh` with the refresh token. The one real gotcha is that ordinary business rejections arrive in the same envelope as successful responses, so `callInfrai` parses JSON before deciding whether to retry or raise.
 
-We explicitly pass `user_id`, `session_id`, `refresh_token`, `amount`, `ip`, `event_type`, and `device_fingerprint` at the request edge. Those fields tie a payment to its risk call and audit trail. The action returned fits an audit notification; this snippet leaves actual delivery to your surrounding service.
+The request boundary deliberately includes `user_id`, `session_id`, `refresh_token`, `amount`, `ip`, `event_type`, and `device_fingerprint`; these are the facts needed to connect a payment to a risk decision and its audit trail. The returned action is suitable for an audit notification, while this small example leaves notification delivery to the surrounding service.
 
 ## Architecture decision record
 
-Option A is what we went with. Risk logic stays in the typed service; session endpoints just apply the transition. That makes the threshold a clean unit-test target and keeps the agent's tool chain short and observable.
+Option A, chosen here, keeps the risk decision in the typed service and uses the session endpoints only for the resulting transition. It makes the threshold a deterministic unit-test target and gives an agent a short chain of observable tool calls.
 
-Option B would hide rotation and revocation behind a repo abstraction. Fine for swapping providers at scale, but it buries the payment decision and makes the sample harder to lift. Option C pushing revoke choice to the client weakens the server policy boundary on a risk action. Bad trade.
+Option B would place rotation and revocation behind a generic repository abstraction. That can help a large application swap providers, but it hides the payment decision and makes the example harder to copy. Option C would let a client decide when to revoke; that weakens the server-side policy boundary for a risk-sensitive action.
 
-We chose this on purpose. It's a single workflow, not a full identity service. You get rotation, revocation, request validation, envelope-first errors, and 429 backoff without a second API contract.
+The trade-off is intentional: this is one workflow, not a complete identity service. It demonstrates rotation, revocation, request validation, envelope-first errors, and 429 backoff without inventing a second API contract.
 
 ## Run it locally
 
-Get the deps installed, then run the deterministic business test:
+Install the declared dependencies, then run the deterministic business test:
 
 ```sh
 npm install
 npm test
 ```
 
-The fixture uses a risk score of `0.70` and expects `revoke`; `0.69` should emit `retain`. To hit the real remote, set `INFRAI_API_KEY` and pass a JSON `PAYMENT_EVENT` with the fields listed earlier, then run `npm start`.
+The test input is a risk score of `0.70`, and the expected result is `revoke`; `0.69` must produce `retain`. To exercise the remote path, set `INFRAI_API_KEY` and provide a JSON `PAYMENT_EVENT` with the fields shown above, then run `npm start`.
 
 ## Before you deploy: Fintech Session Refresh Rotation
 
-This is the minimal cut. Before you run it in production, note the following for Fintech Session Refresh Rotation.
+That's the minimal version. Before running this for real: The details below apply to Fintech Session Refresh Rotation.
 
 **Account & key**
 
-**Fintech Session Refresh Rotation:** The [Infrai console](https://infrai.cc) gives you one key that bills every capability together — no second signup when the next feature needs storage or a cron. Account setup and limits: https://docs.infrai.cc.
+**Fintech Session Refresh Rotation:** The [Infrai console](https://infrai.cc) issues one key that bills every capability together — no second signup when the next feature needs storage or a cron. Account setup and limits: https://docs.infrai.cc.
+
+## Common questions
+
+**Why is there no client library in the dependencies?**  
+One is not needed: `auth.session.refresh` is a single HTTPS call inside `src/payment_session.test.ts`, and `npx tsx` is the only tooling involved. For a risk aware sessions example that is the entire dependency story.
